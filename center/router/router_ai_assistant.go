@@ -90,6 +90,7 @@ func (rt *Router) assistantChatNew(c *gin.Context) {
 	}
 
 	ginx.Dangerous(models.AssistantChatSet(rt.Ctx, chat))
+	metricAssistantChatCreated.Inc()
 	ginx.NewRender(c).Data(chat, nil)
 }
 
@@ -188,6 +189,10 @@ func (rt *Router) assistantMessageNew(c *gin.Context) {
 
 func (rt *Router) processAssistantMessage(parentCtx context.Context, parentCancel context.CancelFunc, lock *models.ChatLock, state *MessageState, streamID string, userId int64, lang string) {
 	msg := state.Msg()
+
+	// In-flight gauge: +1 on entry, defer covers every exit path.
+	metricAssistantInflight.Inc()
+	defer metricAssistantInflight.Dec()
 
 	// Timing instrumentation: capture per-phase durations so we can answer
 	// "where did the 8s go" without re-running the request. All durations are
@@ -894,6 +899,27 @@ func (rt *Router) processAssistantMessage(parentCtx context.Context, parentCance
 	state.Persist(context.Background())
 	tPersisted = time.Since(tStart)
 
+	// Per-phase latency histogram + success count. Only phases that actually ran
+	// are emitted: validate_pre only when handler.Preflight != nil, ttft/stream
+	// only when tFirstToken > 0.
+	obs := func(phase string, d time.Duration) {
+		metricAssistantPhaseLatency.WithLabelValues(phase).Observe(d.Seconds())
+	}
+	obs("total", tPersisted)
+	obs("history", tHistoryLoaded)
+	obs("llm_client", tLLMReady-tHistoryLoaded)
+	obs("intent", tIntent-tLLMReady)
+	if handler.Preflight != nil {
+		obs("validate_pre", tValidatePre-tIntent)
+	}
+	obs("agent_start", tAgentStart-tValidatePre)
+	if tFirstToken > 0 {
+		obs("ttft", tFirstToken-tAgentStart)
+		obs("stream", tStreamDone-tFirstToken)
+	}
+	obs("persist", tPersisted-tStreamDone)
+	metricAssistantTurnTotal.WithLabelValues("success").Inc()
+
 	// One-line summary for easy log scanning. All durations are ms relative to
 	// tStart (goroutine entry). "stream" = tStreamDone - tFirstToken (tail of
 	// LLM output after first token); "persist" = tPersisted - tStreamDone.
@@ -1073,6 +1099,12 @@ func (rt *Router) finishMessage(state *MessageState, streamID string, errCode in
 		logger.Errorf("[Assistant] failed to save error message: %v", err)
 	}
 	state.Persist(context.Background())
+	// errCode != 0 counts as error: positive codes are explicit errors, and -2
+	// reaching here is a parentCtx timeout/shutdown (user cancel is short-circuited
+	// above by MsgCancelExists and already counted by the cancel handler).
+	if errCode != 0 {
+		metricAssistantTurnTotal.WithLabelValues("error").Inc()
+	}
 }
 
 // finishHaltedMessage ends the turn without running the agent (used by preflight
@@ -1083,6 +1115,13 @@ func (rt *Router) finishMessage(state *MessageState, streamID string, errCode in
 // 确认/取消的结果文本要让后续轮模型可见）；空 = 纯中断轮，不落 assistant turn。
 func (rt *Router) finishHaltedMessage(state *MessageState, streamID string, history []aiagent.ChatMessage, responses []models.AssistantMessageResponse, route *models.ConversationRoute, finalText string) {
 	msg := state.Msg()
+
+	// Guard against a cancel racing the resume replay: if the user cancelled while
+	// the confirmation leg was executing, the cancel handler owns the terminal
+	// state and we must not double-count a halted turn over it.
+	if cancelled, _ := models.MsgCancelExists(context.Background(), rt.Redis, msg.ChatID, msg.SeqID); cancelled {
+		return
+	}
 
 	if len(responses) > 0 {
 		responses[0].StreamID = streamID
@@ -1118,6 +1157,7 @@ func (rt *Router) finishHaltedMessage(state *MessageState, streamID string, hist
 		logger.Errorf("[Assistant] failed to save halted message: %v", err)
 	}
 	state.Persist(context.Background())
+	metricAssistantTurnTotal.WithLabelValues("halted").Inc()
 }
 
 // ==================== Stream Segments ====================

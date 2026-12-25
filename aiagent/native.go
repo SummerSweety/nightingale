@@ -2,6 +2,7 @@ package aiagent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -90,6 +91,10 @@ func (a *Agent) runNativeLoop(ctx context.Context, req *AgentRequest, messages [
 	lang := req.Params["lang"]
 	trace := loopTraceID(config.RequestID, req.Params)
 
+	// Iteration observation: resp.Iterations is assigned on every exit path
+	// (success/error/timeout/interrupt/truncate), so a defer covers them all.
+	defer func() { metricLoopIterations.Observe(float64(resp.Iterations)) }()
+
 	for iteration := 0; iteration < config.MaxIterations; iteration++ {
 		select {
 		case <-ctx.Done():
@@ -105,6 +110,13 @@ func (a *Agent) runNativeLoop(ctx context.Context, req *AgentRequest, messages [
 			resp.Error = fmt.Sprintf("LLM call failed at iteration %d: %v", iteration, err)
 			resp.Iterations = iteration
 			return resp
+		}
+
+		// Token usage: the provider reports usage on the stream tail chunk or
+		// the non-streaming response.
+		if out.Usage != nil {
+			metricLLMTokens.WithLabelValues("input").Add(float64(out.Usage.PromptTokens))
+			metricLLMTokens.WithLabelValues("output").Add(float64(out.Usage.CompletionTokens))
 		}
 
 		logLLMRound(config, trace, iteration, out)
@@ -202,6 +214,7 @@ func (a *Agent) runNativeLoop(ctx context.Context, req *AgentRequest, messages [
 			} else {
 				var interrupt *ToolInterrupt
 				observation, interrupt = a.executeToolI(ctx, tc.Name, tc.Arguments, req, config.Tools)
+				metricToolLatency.WithLabelValues(tc.Name).Observe(time.Since(toolStart).Seconds())
 				if interrupt != nil {
 					// 人在环中断：确认文案即本轮答复；被中断的调用不产 ToolResult/
 					// transcript（重放所需状态在 Pending 里，无需进入对话历史）。
@@ -225,6 +238,13 @@ func (a *Agent) runNativeLoop(ctx context.Context, req *AgentRequest, messages [
 				dedup.record(tc.Name, tc.Arguments, observation)
 			}
 			logToolCall(config, trace, iteration, tc, observation, callCounts[callKey], time.Since(toolStart))
+
+			// Tool error observation: executeToolI prefixes Go errors with "Error:",
+			// and some builtin tools return a JSON body with a top-level "error"
+			// field while err==nil (e.g. {"error":...} or {"task_id":N,"error":...}).
+			if toolObservationFailed(observation) {
+				metricToolErrors.WithLabelValues(tc.Name, "error").Inc()
+			}
 
 			// 工具渐进披露：load_skill 成功后把该
 			// 技能声明的 builtin_tools 注入工具表并重建 toolDefs，下一迭代原生
@@ -278,11 +298,26 @@ func (a *Agent) runNativeLoop(ctx context.Context, req *AgentRequest, messages [
 	resp.Error = fmt.Sprintf("reached maximum iterations (%d)", config.MaxIterations)
 	resp.Iterations = config.MaxIterations
 	resp.Incomplete = true
+	metricLoopTruncated.Inc() // loop hit the iteration cap: spiral / dead-loop signal
 	logger.Warningf("%s reached max iterations: trace=%s max=%d tool_calls=%d", config.LogPrefix, trace, config.MaxIterations, len(resp.Steps))
 	if config.ExtractPartialResult && len(resp.Steps) > 0 {
 		a.finalizeExhaustedLoop(ctx, req, messages, toolDefs, config, resp)
 	}
 	return resp
+}
+
+// toolObservationFailed reports whether a tool observation denotes a failure:
+// either the "Error:" prefix produced by executeToolI for Go errors, or a JSON
+// body carrying a non-empty top-level "error" field (some builtin tools return
+// that with err==nil, e.g. {"error":...} or {"task_id":N,"error":...}).
+func toolObservationFailed(observation string) bool {
+	if strings.HasPrefix(observation, "Error:") {
+		return true
+	}
+	var v struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(observation), &v) == nil && v.Error != ""
 }
 
 // nativeLLMResult 是单次原生 LLM 调用聚合后的结果。

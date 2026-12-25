@@ -211,6 +211,7 @@ func (rt *Router) tryResumePending(ctx context.Context, state *MessageState, str
 	if pending.Kind == aiagent.InterruptKindInput {
 		logger.Infof("[Assistant] pending input tool=%s: re-entering agent flow with enriched context (chat=%s seq=%d)",
 			pending.Tool, msg.ChatID, msg.SeqID)
+		metricAssistantInterruptResolved.WithLabelValues("input").Inc()
 		return false, ""
 	}
 
@@ -245,6 +246,7 @@ func (rt *Router) tryResumePending(ctx context.Context, state *MessageState, str
 		text = resumeText(lang,
 			"好的，已取消本次改动，原配置保持不变。如需继续调整，直接说明新的要求即可。",
 			"OK — the change has been cancelled and the original configuration is unchanged. To continue, just describe the new requirements.")
+		metricAssistantInterruptResolved.WithLabelValues("reject").Inc()
 		logger.Infof("[Assistant] pending tool=%s rejected by user (chat=%s seq=%d)", pending.Tool, msg.ChatID, msg.SeqID)
 	} else if cached, ok := rt.getResumeEffect(resumeEffectKey(msg.ChatID, pending.SeqID, pending.Tool, pending.ResumeArgs)); ok {
 		// 效果台账命中：同一个 pending 已成功重放过
@@ -254,9 +256,11 @@ func (rt *Router) tryResumePending(ctx context.Context, state *MessageState, str
 		if cont {
 			logger.Infof("[Assistant] pending tool=%s already applied, feeding result back to agent (chat=%s seq=%d)",
 				pending.Tool, msg.ChatID, msg.SeqID)
+			metricAssistantInterruptResolved.WithLabelValues("approve").Inc()
 			return false, toolContinuationText(lang, cached)
 		}
 		text = formatResumeResult(cached, lang)
+		metricAssistantInterruptResolved.WithLabelValues("approve").Inc() // idempotent replay still counts as approve
 		logger.Infof("[Assistant] pending tool=%s already applied, served from effect ledger (chat=%s seq=%d)",
 			pending.Tool, msg.ChatID, msg.SeqID)
 	} else {
@@ -290,11 +294,13 @@ func (rt *Router) tryResumePending(ctx context.Context, state *MessageState, str
 				// 把结果作为正式上下文交回 agent 继续分析（模型基于结果产出最终结论）。
 				logger.Infof("[Assistant] pending tool=%s approved, feeding result back to agent (chat=%s seq=%d)",
 					pending.Tool, msg.ChatID, msg.SeqID)
+				metricAssistantInterruptResolved.WithLabelValues("approve").Inc()
 				return false, toolContinuationText(lang, out)
 			}
 			text = formatResumeResult(out, lang)
+			metricAssistantInterruptResolved.WithLabelValues("approve").Inc()
 		}
-		logger.Infof("[Assistant] pending tool=%s approved, replayed deterministically (chat=%s seq=%d handled=%v err=%v)",
+		logger.Infof("[Assistant] pending tool=%s replayed (chat=%s seq=%d handled=%v err=%v)",
 			pending.Tool, msg.ChatID, msg.SeqID, handled, err)
 	}
 

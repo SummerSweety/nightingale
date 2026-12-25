@@ -105,6 +105,7 @@ func (rt *Router) EnsureAssistantChat(userID int64, chatID string, page models.A
 			if err := models.AssistantChatSet(rt.Ctx, chat); err != nil {
 				return nil, fmt.Errorf("create assistant chat with supplied id: %w", err)
 			}
+			metricAssistantChatCreated.Inc()
 			return &chat, nil
 		}
 	}
@@ -121,6 +122,7 @@ func (rt *Router) EnsureAssistantChat(userID int64, chatID string, page models.A
 	if err := models.AssistantChatSet(rt.Ctx, chat); err != nil {
 		return nil, fmt.Errorf("create assistant chat: %w", err)
 	}
+	metricAssistantChatCreated.Inc()
 	return &chat, nil
 }
 
@@ -131,11 +133,11 @@ func (rt *Router) EnsureAssistantChat(userID int64, chatID string, page models.A
 //
 // Returns (result, httpStatus, error). The httpStatus convention:
 //   - 0       — system / infrastructure error (db, Redis, …). HTTP caller is
-//               expected to surface it via ginx.Dangerous, matching n9e's
-//               site-wide "200 + {err: ...}" envelope so the fe interceptor
-//               and 5xx alerts behave like every other endpoint.
+//     expected to surface it via ginx.Dangerous, matching n9e's
+//     site-wide "200 + {err: ...}" envelope so the fe interceptor
+//     and 5xx alerts behave like every other endpoint.
 //   - non-0   — the response carries semantic meaning (409 chat-busy, 500
-//               stream-init-fail). Caller should ginx.Bomb(status, msg).
+//     stream-init-fail). Caller should ginx.Bomb(status, msg).
 func (rt *Router) StartAssistantMessage(userID int64, chat *models.AssistantChat, query models.AssistantMessageQuery, lang string) (*MessageStartResult, int, error) {
 	// Acquire per-chat Redis lock. See models.ChatLock for TTL/renewal semantics.
 	bgCtx := context.Background()
@@ -144,6 +146,7 @@ func (rt *Router) StartAssistantMessage(userID int64, chat *models.AssistantChat
 		return nil, 0, err
 	}
 	if lock == nil {
+		metricAssistantBusyReject.Inc() // same chat is in flight; new message rejected
 		return nil, http.StatusConflict, fmt.Errorf("chat is busy, please wait for the current message to finish")
 	}
 
@@ -198,6 +201,8 @@ func (rt *Router) StartAssistantMessage(userID int64, chat *models.AssistantChat
 	if initErr != nil {
 		models.AssistantMessageSetStatus(rt.Ctx, msg.ChatID, msg.SeqID, models.MessageStatusCancel)
 		lock.Release(bgCtx, rt.Redis)
+		// stream init failed: a system error, not a user cancel; count as error.
+		metricAssistantTurnTotal.WithLabelValues("error").Inc()
 		return nil, http.StatusInternalServerError, fmt.Errorf("stream init failed: %w", initErr)
 	}
 
@@ -261,5 +266,8 @@ func (rt *Router) CancelAssistantMessageInternal(ctx context.Context, chatID str
 		logger.Warningf("[Assistant] cancel AssistantMessageSet chat=%s seq=%d: %v", chatID, seqID, err)
 	}
 	models.AssistantMessageSetStatus(rt.Ctx, chatID, seqID, models.MessageStatusCancel)
+	// canceled terminal count: the cancel handler is the authoritative writer;
+	// the owner-side finishMessage(-2) is short-circuited by MsgCancelExists.
+	metricAssistantTurnTotal.WithLabelValues("canceled").Inc()
 	return nil
 }
